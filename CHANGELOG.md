@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **cross-spawn 7.1.2 in every lockfile.** Lockfile-only update from 7.0.6 for GHSA-ghv9-86vm-4v8m (critical; command injection on Windows when spawning batch files). No direct dependency or code changed.
 - **`minimatch` 11.0.10 in the dev toolchain** (GHSA-cf2h-pxjq-68xw, high; GHSA-c859-jr93-m5j4 and GHSA-hqmv-qgp3-jx75, moderate; all affect `<= 11.0.7`): the three scoped `minimatch` overrides under `eslint`, `@eslint/config-array` and `@typescript-eslint/typescript-estree` now ask for `^11.0.8` (was the exact `11.0.4`), so the lockfile resolves 11.0.10 (was 11.0.4). Lockfile and override only; no application code changed.
+- **Scoped `minimatch` overrides under the ESLint toolchain removed.** The three entries under `eslint`, `@eslint/config-array` and `@typescript-eslint/typescript-estree` are gone: all three consumers now declare `minimatch` `^11.0.1` or higher themselves (`^11.0.5` for the two ESLint packages, `^11.0.1` for `@typescript-eslint/typescript-estree`), so the lockfile resolves 11.0.10 without an override, above the `11.0.8` fix floor. `eslint` 10.16.0, `@eslint/config-array` 0.23.7 and `@typescript-eslint/typescript-estree` 8.74.0 are unchanged, and no application code changed.
 
 ## [0.12.2] - 2026-11-17
 
