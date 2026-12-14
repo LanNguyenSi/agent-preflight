@@ -16,7 +16,7 @@ jobs:
         # package.json still allows 20.19.0, which CI no longer exercises.
         node-version: ['22', '24']
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5.1.0
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node-version }}
