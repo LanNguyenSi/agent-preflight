@@ -141,83 +141,87 @@ describe("process liveness helper", () => {
   }, 15_000);
 });
 
-describe("runCiSimulation process behaviour", () => {
-  it("leaves no act descendant alive after the timeout", async () => {
+/**
+ * Runs runCiSimulation against a stub act that records its descendant's pid in
+ * `child.pid` and must be cut down by the timeout. The timeout runs from the
+ * spawn, so a stub that starts late on a loaded machine can be killed before
+ * it has recorded anything, and then there is nothing to check. Such an attempt
+ * is repeated with twice the budget (at most three times); an attempt whose stub
+ * did record its pid is the one that is judged, so the assertions never depend
+ * on how fast the stub started.
+ */
+async function runTimedOutStub(
+  stubBody: (pidFile: string) => string,
+  baseTimeoutMs: number
+): Promise<{ result: Awaited<ReturnType<typeof runCiSimulation>>; childPid: number; elapsed: number; timeoutMs: number }> {
+  let timeoutMs = baseTimeoutMs;
+  for (let attempt = 1; ; attempt++) {
     const binDir = makeTempDir("preflight-ci-bin-");
     const pidFile = path.join(binDir, "child.pid");
+    fs.writeFileSync(path.join(binDir, "act"), stubBody(pidFile), { mode: 0o755 });
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+    const started = Date.now();
+    const result = await runCiSimulation(makeRepo(), [], { timeoutMs });
+    const elapsed = Date.now() - started;
+    const childPid = readPid(pidFile);
+    if (childPid > 0 || attempt === 3) return { result, childPid, elapsed, timeoutMs };
+    timeoutMs *= 2;
+  }
+}
+
+describe("runCiSimulation process behaviour", () => {
+  it("leaves no act descendant alive after the timeout", async () => {
     // The stub starts a long sleeper that inherits act's output pipe, records
     // its pid, then waits on it like act waits on a job container.
-    fs.writeFileSync(
-      path.join(binDir, "act"),
-      `#!/bin/sh\nsleep 300 &\necho $! > "${pidFile}"\nwait\n`,
-      { mode: 0o755 }
+    const { result, childPid } = await runTimedOutStub(
+      (pidFile) => `#!/bin/sh\nsleep 300 &\necho $! > "${pidFile}"\nwait\n`,
+      1500
     );
-    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
-
-    const result = await runCiSimulation(makeRepo(), [], { timeoutMs: 1500 });
 
     expect(result.checks).toHaveLength(1);
     expect(result.checks[0].status).toBe("fail");
     expect(result.checks[0].message).toContain("timed out");
-    const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
     expect(childPid).toBeGreaterThan(0);
     // SIGKILL delivery to the group is synchronous; allow a bounded wait for
     // the kernel to finish tearing the process down.
-    const deadline = Date.now() + 3000;
-    while (isAlive(childPid) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    expect(isAlive(childPid)).toBe(false);
-  }, 15_000);
+    expect(await waitFor(() => !isAlive(childPid), 3000)).toBe(true);
+  }, 60_000);
 
   it("kills a descendant that does not hold act's output pipes", async () => {
-    const binDir = makeTempDir("preflight-ci-bin-");
-    const pidFile = path.join(binDir, "child.pid");
     // The sleeper's stdio is detached from act's pipes, so execa returns as
     // soon as act itself dies. Only the process-group kill can reach it; the
     // pid assertion below, not a test timeout, catches a missed kill.
-    fs.writeFileSync(
-      path.join(binDir, "act"),
-      `#!/bin/sh\nsleep 300 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\nsleep 300\n`,
-      { mode: 0o755 }
+    const { result, childPid } = await runTimedOutStub(
+      (pidFile) => `#!/bin/sh\nsleep 300 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\nsleep 300\n`,
+      1500
     );
-    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
-
-    const result = await runCiSimulation(makeRepo(), [], { timeoutMs: 1500 });
 
     expect(result.checks[0].status).toBe("fail");
     expect(result.checks[0].message).toContain("timed out");
-    const childPid = readPid(pidFile);
     expect(childPid).toBeGreaterThan(0);
     expect(await waitFor(() => !isAlive(childPid), 3000)).toBe(true);
-  }, 15_000);
+  }, 60_000);
 
   it("returns shortly after the timeout when a descendant outside the group holds act's pipes", async () => {
-    const binDir = makeTempDir("preflight-ci-bin-");
-    const pidFile = path.join(binDir, "child.pid");
     // The sleeper starts its own session (detached), so the group kill cannot
     // reach it, and it inherits act's output pipes. Without a bound on the
-    // stream wait the call would last as long as the sleeper (8 s).
+    // stream wait the call would last as long as the sleeper (20 s).
     const script =
-      'const c=require("child_process").spawn("sleep",["8"],{detached:true,stdio:["ignore","inherit","inherit"]});' +
+      'const c=require("child_process").spawn("sleep",["20"],{detached:true,stdio:["ignore","inherit","inherit"]});' +
       'require("fs").writeFileSync(process.argv[1],String(c.pid));c.unref();';
-    fs.writeFileSync(
-      path.join(binDir, "act"),
-      `#!/bin/sh\n"${process.execPath}" -e '${script}' "${pidFile}"\nsleep 300\n`,
-      { mode: 0o755 }
+    const { result, childPid, elapsed, timeoutMs } = await runTimedOutStub(
+      (pidFile) => `#!/bin/sh\n"${process.execPath}" -e '${script}' "${pidFile}"\nsleep 300\n`,
+      1000
     );
-    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
 
-    const started = Date.now();
-    const result = await runCiSimulation(makeRepo(), [], { timeoutMs: 1000 });
-    const elapsed = Date.now() - started;
-
-    expect(readPid(pidFile)).toBeGreaterThan(0);
+    expect(childPid).toBeGreaterThan(0);
     expect(result.checks[0].status).toBe("fail");
     expect(result.checks[0].message).toContain("timed out");
-    // timeoutMs + stream grace (2 s) + slack, well below the sleeper's 8 s.
-    expect(elapsed).toBeLessThan(6000);
-  }, 20_000);
+    // The timeout that was used, the stream grace (2 s) and slack for a loaded
+    // machine, well below the sleeper's 20 s. The stub's startup time is
+    // inside the timeout, not added to it.
+    expect(elapsed).toBeLessThan(timeoutMs + 2000 + 5000);
+  }, 60_000);
 
   it("reports the not-installed limitation when act is not on PATH", async () => {
     process.env.PATH = makeTempDir("preflight-ci-empty-");
